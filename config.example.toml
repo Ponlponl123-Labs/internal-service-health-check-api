@@ -1,0 +1,57 @@
+# Example configuration for pfSense / Linux / Windows
+# Live-reloaded automatically when modified (checked lazily on requests, 0% idle CPU).
+
+[server]
+# Bind to 127.0.0.1 when running behind HAProxy on pfSense
+host = "127.0.0.1"
+port = 8080
+threads = 2
+single_threaded = false
+max_queue = 64
+
+# Optional Bearer token (recommended if exposed via HAProxy without WAF)
+# api_token = "change-me-to-a-long-random-token"
+
+# Set true behind HAProxy so rate limiting uses X-Forwarded-For / X-Real-IP
+trust_proxy = true
+
+# Built-in L7 per-IP rate limiting (0 = disabled)
+rate_limit_per_min = 60
+rate_limit_burst = 15
+
+# Minimum interval (ms) between config file mtime checks (0 = disable live reload)
+reload_interval_ms = 5000
+
+[health]
+# Probe timeout (ms)
+timeout_ms = 2000
+# Cache probe results (ms) to save power/CPU and prevent thundering herd (0 = disabled)
+cache_ttl_ms = 2000
+# DNS cache TTL (ms) for hostname targets
+dns_ttl_ms = 30000
+
+# Supported protocols: TCP, UDP, HTTP, DNS, REDIS, ICMP (or PING)
+[services.web]
+host = "example.com"
+port = 80
+type = "HTTP"
+path = "/"
+
+[services.dns]
+host = "1.1.1.1"
+port = 53
+type = "DNS"
+
+# [services.gateway]
+# host = "192.168.1.1"
+# type = "ICMP"
+
+# [services.redis]
+# host = "10.0.0.6"
+# port = 6379
+# type = "REDIS"
+
+# [services.postgres]
+# host = "10.0.0.5"
+# port = 5432
+# type = "TCP"

@@ -16,5 +16,6 @@ RUN mv ./target/release/internal-service-health-check-api ./app
 FROM scratch AS runtime
 WORKDIR /app
 COPY --from=builder /app/app /usr/local/bin/
+USER 65534:65534
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/app"]

@@ -3,8 +3,13 @@ services:
     build: .
     ports:
       - 8080:8080
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     environment:
-      - SINGLE_THREADED=true
+      - ISHC_SINGLE_THREADED=true
       
       - WEB_HEALTH_HOST=example.com
       - WEB_HEALTH_PORT=80
