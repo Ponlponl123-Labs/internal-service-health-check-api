@@ -64,7 +64,13 @@ jobs:
 
       - name: Build (cross)
         if: matrix.use_cross
-        run: cross build --release --locked --target ${{ matrix.target }}
+        run: |
+          for i in 1 2 3; do
+            cross build --release --locked --target ${{ matrix.target }} && exit 0
+            echo "cross attempt $i failed"
+            [ "$i" -eq 3 ] && exit 1
+            sleep 5
+          done
 
       - name: Build (native)
         if: ${{ !matrix.use_cross }}
