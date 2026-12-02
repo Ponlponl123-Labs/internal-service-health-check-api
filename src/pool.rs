@@ -1,8 +1,13 @@
 use std::{
     collections::VecDeque,
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
 };
+
+const WORKER_STACK_SIZE: usize = 64 * 1024;
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
@@ -15,6 +20,7 @@ struct Shared {
     state: Mutex<PoolState>,
     cvar: Condvar,
     max_queue: usize,
+    pending: AtomicUsize,
 }
 
 pub struct ThreadPool {
@@ -34,15 +40,28 @@ impl ThreadPool {
             }),
             cvar: Condvar::new(),
             max_queue,
+            pending: AtomicUsize::new(0),
         });
 
         let mut workers = Vec::with_capacity(size);
         for _ in 0..size {
             let shared_clone = Arc::clone(&shared);
-            workers.push(thread::spawn(move || worker_loop(shared_clone)));
+            let handle = thread::Builder::new()
+                .stack_size(WORKER_STACK_SIZE)
+                .spawn(move || worker_loop(shared_clone))
+                .unwrap_or_else(|_| {
+                    let s = Arc::clone(&shared);
+                    thread::spawn(move || worker_loop(s))
+                });
+            workers.push(handle);
         }
 
         Self { workers, shared }
+    }
+
+    #[inline]
+    pub fn has_pending(&self) -> bool {
+        self.shared.pending.load(Ordering::Relaxed) > 0
     }
 
     pub fn try_execute<F>(&self, f: F) -> Result<(), F>
@@ -54,6 +73,7 @@ impl ThreadPool {
             return Err(f);
         }
         state.jobs.push_back(Box::new(f));
+        self.shared.pending.store(state.jobs.len(), Ordering::Relaxed);
         self.shared.cvar.notify_one();
         Ok(())
     }
@@ -69,7 +89,9 @@ fn worker_loop(shared: Arc<Shared>) {
             if state.shutdown && state.jobs.is_empty() {
                 return;
             }
-            state.jobs.pop_front()
+            let job = state.jobs.pop_front();
+            shared.pending.store(state.jobs.len(), Ordering::Relaxed);
+            job
         };
 
         if let Some(job) = job {
@@ -124,6 +146,7 @@ mod tests {
         let _ = rx.recv();
 
         assert!(pool.try_execute(|| {}).is_ok());
+        assert!(pool.has_pending());
         assert!(pool.try_execute(|| {}).is_err());
 
         let _ = done_tx.send(());

@@ -71,10 +71,9 @@ struct ProbeState {
 
 #[derive(Debug)]
 pub struct ServiceEntry {
-    name: Box<str>, // stored uppercase ASCII
+    name: Box<str>,
     protocol: Protocol,
-    path: Box<str>,
-    host_header: Box<str>,
+    path: Option<Box<str>>,
     target: TargetAddr,
     probe_lock: Mutex<ProbeState>,
     probe_cvar: Condvar,
@@ -132,7 +131,6 @@ impl ServiceEntry {
         protocol: Protocol,
         path: Option<String>,
     ) -> Self {
-        let host_header = host.clone().into_boxed_str();
         let target = if let Ok(ip) = host.parse::<IpAddr>() {
             TargetAddr::Static(SocketAddr::new(ip, port))
         } else {
@@ -142,16 +140,19 @@ impl ServiceEntry {
                 cache: Mutex::new(None),
             }
         };
-        let clean_path = match path {
-            Some(p) if p.starts_with('/') => p,
-            Some(p) if !p.is_empty() => format!("/{p}"),
-            _ => "/".to_string(),
+        let clean_path = if protocol == Protocol::Http {
+            match path {
+                Some(p) if p.starts_with('/') => Some(p.into_boxed_str()),
+                Some(p) if !p.is_empty() => Some(format!("/{p}").into_boxed_str()),
+                _ => None,
+            }
+        } else {
+            None
         };
         Self {
             name: name.into_boxed_str(),
             protocol,
-            path: clean_path.into_boxed_str(),
-            host_header,
+            path: clean_path,
             target,
             probe_lock: Mutex::new(ProbeState::default()),
             probe_cvar: Condvar::new(),
@@ -201,7 +202,7 @@ impl ServiceRegistry {
     }
 
     pub fn check(&self, entry: &ServiceEntry) -> bool {
-        // Fast path + singleflight coalescing to prevent thundering herd & save power
+        // Fast path + stale-while-revalidate + singleflight coalescing
         {
             let mut state = entry.probe_lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
@@ -214,6 +215,12 @@ impl ServiceRegistry {
                 if !state.in_flight {
                     state.in_flight = true;
                     break;
+                }
+                // Another worker is already refreshing; return recent result instead of stalling pool
+                if !self.cache_ttl.is_zero()
+                    && let Some((healthy, _)) = state.last
+                {
+                    return healthy;
                 }
                 state = entry
                     .probe_cvar
@@ -238,7 +245,18 @@ impl ServiceRegistry {
         match entry.protocol {
             Protocol::Tcp => TcpStream::connect_timeout(&addr, self.timeout).is_ok(),
             Protocol::Udp => check_udp_health(addr, self.timeout),
-            Protocol::Http => check_http_health(addr, &entry.host_header, &entry.path, self.timeout),
+            Protocol::Http => {
+                let host_hdr = match &entry.target {
+                    TargetAddr::Dynamic { host, .. } => Some(host.as_ref()),
+                    TargetAddr::Static(_) => None,
+                };
+                check_http_health(
+                    addr,
+                    host_hdr,
+                    entry.path.as_deref().unwrap_or("/"),
+                    self.timeout,
+                )
+            }
             Protocol::Dns => check_dns_health(addr, self.timeout),
             Protocol::Redis => check_redis_health(addr, self.timeout),
             Protocol::Icmp => check_icmp_health(addr.ip(), self.timeout),
@@ -286,7 +304,7 @@ fn check_udp_health(addr: SocketAddr, timeout: Duration) -> bool {
     socket.recv(&mut buf).is_ok()
 }
 
-fn check_http_health(addr: SocketAddr, host: &str, path: &str, timeout: Duration) -> bool {
+fn check_http_health(addr: SocketAddr, host: Option<&str>, path: &str, timeout: Duration) -> bool {
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
         return false;
     };
@@ -296,12 +314,18 @@ fn check_http_health(addr: SocketAddr, host: &str, path: &str, timeout: Duration
 
     let mut req_buf = [0u8; 512];
     let mut cursor = std::io::Cursor::new(&mut req_buf[..]);
-    if write!(
-        cursor,
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ishc/1.0\r\nConnection: close\r\n\r\n"
-    )
-    .is_err()
-    {
+    let write_res = match host {
+        Some(h) => write!(
+            cursor,
+            "GET {path} HTTP/1.1\r\nHost: {h}\r\nUser-Agent: ishc/1.0\r\nConnection: close\r\n\r\n"
+        ),
+        None => write!(
+            cursor,
+            "GET {path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ishc/1.0\r\nConnection: close\r\n\r\n",
+            addr.ip()
+        ),
+    };
+    if write_res.is_err() {
         return false;
     }
     let req_len = cursor.position() as usize;

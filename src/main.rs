@@ -1,7 +1,7 @@
 use internal_service_health_check_api::{
     ThreadPool,
     config::ConfigManager,
-    http::handle_connection,
+    http::{handle_connection, handle_connection_keepalive},
     rate_limit::RateLimiter,
 };
 use std::{net::TcpListener, sync::Arc};
@@ -29,13 +29,16 @@ fn main() {
             handle_connection(stream, &cfg, &limiter);
         }
     } else {
-        let pool = ThreadPool::new(initial.settings.threads, initial.settings.max_queue);
+        let pool = Arc::new(ThreadPool::new(
+            initial.settings.threads,
+            initial.settings.max_queue,
+        ));
         for stream in listener.incoming().flatten() {
             let mgr = Arc::clone(&config_mgr);
             let lim = Arc::clone(&limiter);
+            let pool_ref = Arc::clone(&pool);
             let _ = pool.try_execute(move || {
-                let cfg = mgr.current();
-                handle_connection(stream, &cfg, &lim);
+                handle_connection_keepalive(stream, &mgr, &lim, || !pool_ref.has_pending());
             });
         }
     }

@@ -3,7 +3,10 @@ use std::{
     collections::HashMap,
     env, fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -51,7 +54,6 @@ pub struct RuntimeConfig {
 }
 
 struct ReloadMeta {
-    last_checked: Instant,
     last_modified: Option<SystemTime>,
 }
 
@@ -59,6 +61,8 @@ pub struct ConfigManager {
     config_path: Option<PathBuf>,
     env_vars: Vec<(String, String)>,
     state: RwLock<Arc<RuntimeConfig>>,
+    started_at: Instant,
+    next_check_ms: AtomicU64,
     meta: Mutex<ReloadMeta>,
 }
 
@@ -73,7 +77,15 @@ impl ConfigManager {
                 p.exists().then_some(p)
             });
 
-        let env_vars: Vec<(String, String)> = env::vars().collect();
+        let env_vars: Vec<(String, String)> = env::vars()
+            .filter(|(k, _)| {
+                k.starts_with("ISHC_")
+                    || k.ends_with("_HEALTH_HOST")
+                    || k.ends_with("_HEALTH_PORT")
+                    || k.ends_with("_HEALTH_TYPE")
+                    || k.ends_with("_HEALTH_PATH")
+            })
+            .collect();
         let (runtime, last_modified) = Self::build_runtime(config_path.as_deref(), &env_vars)
             .unwrap_or_else(|e| {
                 eprintln!("Config load warning ({e}); falling back to env/defaults");
@@ -87,42 +99,49 @@ impl ConfigManager {
                 )
             });
 
+        let initial_interval = runtime.settings.reload_interval.as_millis() as u64;
+
         Self {
             config_path,
             env_vars,
             state: RwLock::new(Arc::new(runtime)),
-            meta: Mutex::new(ReloadMeta {
-                last_checked: Instant::now(),
-                last_modified,
-            }),
+            started_at: Instant::now(),
+            next_check_ms: AtomicU64::new(initial_interval),
+            meta: Mutex::new(ReloadMeta { last_modified }),
         }
     }
 
     #[inline]
     pub fn current(&self) -> Arc<RuntimeConfig> {
         if let Some(path) = &self.config_path {
-            self.maybe_reload(path);
+            let next = self.next_check_ms.load(Ordering::Relaxed);
+            if next != 0 {
+                let now_ms = self.started_at.elapsed().as_millis() as u64;
+                if now_ms >= next {
+                    self.maybe_reload(path, now_ms);
+                }
+            }
         }
         Arc::clone(&self.state.read().unwrap_or_else(|e| e.into_inner()))
     }
 
-    fn maybe_reload(&self, path: &Path) {
-        let interval = self
+    fn maybe_reload(&self, path: &Path, now_ms: u64) {
+        let Ok(mut meta) = self.meta.try_lock() else {
+            return;
+        };
+        let interval_ms = self
             .state
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .settings
-            .reload_interval;
-        if interval.is_zero() {
+            .reload_interval
+            .as_millis() as u64;
+        if interval_ms == 0 {
+            self.next_check_ms.store(0, Ordering::Relaxed);
             return;
         }
-        let Ok(mut meta) = self.meta.try_lock() else {
-            return;
-        };
-        if meta.last_checked.elapsed() < interval {
-            return;
-        }
-        meta.last_checked = Instant::now();
+        self.next_check_ms
+            .store(now_ms.saturating_add(interval_ms), Ordering::Relaxed);
 
         let Ok(fs_meta) = fs::metadata(path) else {
             return;
@@ -134,7 +153,16 @@ impl ConfigManager {
 
         match Self::build_runtime(Some(path), &self.env_vars) {
             Ok((new_runtime, new_mtime)) => {
+                let new_interval = new_runtime.settings.reload_interval.as_millis() as u64;
                 meta.last_modified = new_mtime;
+                self.next_check_ms.store(
+                    if new_interval == 0 {
+                        0
+                    } else {
+                        now_ms.saturating_add(new_interval)
+                    },
+                    Ordering::Relaxed,
+                );
                 let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
                 *guard = Arc::new(new_runtime);
                 eprintln!(

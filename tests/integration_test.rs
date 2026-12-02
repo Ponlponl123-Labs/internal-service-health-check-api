@@ -87,3 +87,45 @@ fn config_manager_supports_live_reload_without_background_threads() {
     assert_eq!(services.len(), 1);
     assert!(apply_toml("[unknown_section]\nfoo = 1\n", &mut settings, &mut services).is_err());
 }
+
+#[test]
+fn handles_multiple_requests_over_keepalive_connection() {
+    use internal_service_health_check_api::{
+        config::ConfigManager,
+        http::handle_connection_keepalive,
+    };
+    use std::thread;
+
+    let mgr = std::sync::Arc::new(ConfigManager::load());
+    let limiter = std::sync::Arc::new(RateLimiter::new());
+    let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+    let srv_addr = srv.local_addr().unwrap();
+
+    let mgr_c = std::sync::Arc::clone(&mgr);
+    let lim_c = std::sync::Arc::clone(&limiter);
+    let handle = thread::spawn(move || {
+        let (accepted, _) = srv.accept().unwrap();
+        handle_connection_keepalive(accepted, &mgr_c, &lim_c, || true);
+    });
+
+    let mut client = TcpStream::connect(srv_addr).unwrap();
+    let mut buf = [0u8; 512];
+
+    // Request 1 (keep-alive)
+    client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    let n1 = client.read(&mut buf).unwrap();
+    let r1 = std::str::from_utf8(&buf[..n1]).unwrap();
+    assert!(r1.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(r1.contains("Connection: keep-alive"));
+
+    // Request 2 on the SAME socket (explicit close)
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let n2 = client.read(&mut buf).unwrap();
+    let r2 = std::str::from_utf8(&buf[..n2]).unwrap();
+    assert!(r2.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(r2.contains("Connection: close"));
+
+    handle.join().unwrap();
+}

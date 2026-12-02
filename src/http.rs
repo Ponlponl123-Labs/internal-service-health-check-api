@@ -1,5 +1,5 @@
 use crate::{
-    config::RuntimeConfig,
+    config::{ConfigManager, RuntimeConfig},
     health_check::is_valid_service_name,
     rate_limit::RateLimiter,
 };
@@ -10,12 +10,16 @@ use std::{
 };
 
 const MAX_REQ_BYTES: usize = 2048;
+const MAX_KEEPALIVE_REQS: usize = 256;
 const IO_TIMEOUT: Duration = Duration::from_millis(1500);
+const KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_millis(150);
 
-const RESP_HELLO: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nHello World!";
+const RESP_HELLO_CLOSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nHello World!";
+const RESP_HELLO_KA: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nCache-Control: no-store\r\nConnection: keep-alive\r\n\r\nHello World!";
 const RESP_BAD_REQUEST: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 15\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nInvalid request";
 const RESP_UNAUTHORIZED: &[u8] = b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nUnauthorized";
-const RESP_NOT_FOUND: &[u8] = b"HTTP/1.1 404 Not Found\r\nContent-Length: 17\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nService not found";
+const RESP_NOT_FOUND_CLOSE: &[u8] = b"HTTP/1.1 404 Not Found\r\nContent-Length: 17\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nService not found";
+const RESP_NOT_FOUND_KA: &[u8] = b"HTTP/1.1 404 Not Found\r\nContent-Length: 17\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nCache-Control: no-store\r\nConnection: keep-alive\r\n\r\nService not found";
 const RESP_METHOD_NOT_ALLOWED: &[u8] = b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Length: 18\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nMethod not allowed";
 const RESP_TIMEOUT: &[u8] = b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 15\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nRequest timeout";
 const RESP_TOO_MANY: &[u8] = b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nContent-Length: 17\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nToo many requests";
@@ -124,6 +128,27 @@ pub fn extract_client_ip(headers: &[u8], peer_ip: Option<IpAddr>, trust_proxy: b
     x_real.or(x_fwd).or(peer_ip)
 }
 
+fn wants_keep_alive(headers: &[u8], default_ka: bool) -> bool {
+    for line in headers.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            break;
+        }
+        if let Some(colon) = line.iter().position(|&b| b == b':')
+            && line[..colon].eq_ignore_ascii_case(b"connection")
+        {
+            let val = trim_ascii_ws(&line[colon + 1..]);
+            if val.eq_ignore_ascii_case(b"close") {
+                return false;
+            }
+            if val.eq_ignore_ascii_case(b"keep-alive") {
+                return true;
+            }
+        }
+    }
+    default_ka
+}
+
 fn has_valid_bearer(headers: &[u8], expected_token: &[u8]) -> bool {
     for line in headers.split(|&b| b == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -144,8 +169,13 @@ fn has_valid_bearer(headers: &[u8], expected_token: &[u8]) -> bool {
 }
 
 pub fn parse_request<'a>(raw: &'a [u8], api_token: Option<&[u8]>) -> (ParseResult<'a>, &'a [u8]) {
+    let (res, headers, _) = parse_request_ex(raw, api_token);
+    (res, headers)
+}
+
+fn parse_request_ex<'a>(raw: &'a [u8], api_token: Option<&[u8]>) -> (ParseResult<'a>, &'a [u8], bool) {
     let Some(line_end) = raw.iter().position(|&b| b == b'\n') else {
-        return (ParseResult::BadRequest, &[]);
+        return (ParseResult::BadRequest, &[], false);
     };
     let mut first_line = &raw[..line_end];
     if first_line.ends_with(b"\r") {
@@ -157,57 +187,67 @@ pub fn parse_request<'a>(raw: &'a [u8], api_token: Option<&[u8]>) -> (ParseResul
     let (Some(method), Some(target), Some(version), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
-        return (ParseResult::BadRequest, headers);
+        return (ParseResult::BadRequest, headers, false);
     };
 
-    if version != b"HTTP/1.1" && version != b"HTTP/1.0" && version != b"HTTP/2.0" {
-        return (ParseResult::BadRequest, headers);
-    }
+    let default_ka = if version == b"HTTP/1.1" || version == b"HTTP/2.0" {
+        true
+    } else if version == b"HTTP/1.0" {
+        false
+    } else {
+        return (ParseResult::BadRequest, headers, false);
+    };
+
     if method != b"GET" {
-        return (ParseResult::MethodNotAllowed, headers);
+        return (ParseResult::MethodNotAllowed, headers, false);
     }
 
     if let Some(expected_token) = api_token
         && !has_valid_bearer(headers, expected_token)
     {
-        return (ParseResult::Unauthorized, headers);
+        return (ParseResult::Unauthorized, headers, false);
     }
 
     let Some(path_bytes) = target.strip_prefix(b"/") else {
-        return (ParseResult::BadRequest, headers);
+        return (ParseResult::BadRequest, headers, false);
     };
     let Ok(path) = std::str::from_utf8(path_bytes) else {
-        return (ParseResult::BadRequest, headers);
+        return (ParseResult::BadRequest, headers, false);
     };
+
+    let keep_alive = wants_keep_alive(headers, default_ka);
     if path.is_empty() {
-        return (ParseResult::Hello, headers);
+        return (ParseResult::Hello, headers, keep_alive);
     }
     if !is_valid_service_name(path) {
-        return (ParseResult::BadRequest, headers);
+        return (ParseResult::BadRequest, headers, false);
     }
-    (ParseResult::Check(path), headers)
+    (ParseResult::Check(path), headers, keep_alive)
 }
 
 #[inline]
-fn write_response(stream: &mut TcpStream, bytes: &[u8]) {
-    let _ = stream.write_all(bytes);
+fn write_response(stream: &mut TcpStream, bytes: &[u8]) -> bool {
+    stream.write_all(bytes).is_ok()
 }
 
-fn write_service_response(stream: &mut TcpStream, healthy: bool, service_name: &str) {
+fn write_service_response(stream: &mut TcpStream, healthy: bool, service_name: &str, keep_alive: bool) -> bool {
     let mut stack_buf = [0u8; 640];
     let (status, suffix, body_len) = if healthy {
         ("200 OK", "is healthy", 19 + service_name.len())
     } else {
         ("503 Service Unavailable", "is not responding", 26 + service_name.len())
     };
+    let conn = if keep_alive { "keep-alive" } else { "close" };
     let mut cursor = Cursor::new(&mut stack_buf[..]);
     let res = write!(
         cursor,
-        "HTTP/1.1 {status}\r\nContent-Length: {body_len}\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nService {service_name} {suffix}"
+        "HTTP/1.1 {status}\r\nContent-Length: {body_len}\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nCache-Control: no-store\r\nConnection: {conn}\r\n\r\nService {service_name} {suffix}"
     );
     if res.is_ok() {
         let len = cursor.position() as usize;
-        write_response(stream, &stack_buf[..len]);
+        write_response(stream, &stack_buf[..len])
+    } else {
+        false
     }
 }
 
@@ -215,64 +255,164 @@ pub fn handle_connection(mut stream: TcpStream, cfg: &RuntimeConfig, limiter: &R
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_nodelay(true);
-    let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
+    let peer_ip = if cfg.settings.rate_limit_per_min > 0 {
+        stream.peer_addr().ok().map(|a| a.ip())
+    } else {
+        None
+    };
 
     let mut buf = [0u8; MAX_REQ_BYTES];
     let mut filled = 0usize;
+    let _ = handle_one_request(&mut stream, &mut buf, &mut filled, peer_ip, cfg, limiter, false, true);
+}
 
+pub fn handle_connection_keepalive<F>(
+    mut stream: TcpStream,
+    config_mgr: &ConfigManager,
+    limiter: &RateLimiter,
+    allow_keepalive: F,
+) where
+    F: Fn() -> bool,
+{
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_nodelay(true);
+
+    let mut cfg = config_mgr.current();
+    let mut peer_ip = if cfg.settings.rate_limit_per_min > 0 {
+        stream.peer_addr().ok().map(|a| a.ip())
+    } else {
+        None
+    };
+
+    let mut buf = [0u8; MAX_REQ_BYTES];
+    let mut filled = 0usize;
+    let mut ka_timeout_set = false;
+
+    for req_idx in 0..MAX_KEEPALIVE_REQS {
+        if req_idx > 0 {
+            if !ka_timeout_set {
+                let _ = stream.set_read_timeout(Some(KEEPALIVE_IDLE_TIMEOUT));
+                ka_timeout_set = true;
+            }
+            cfg = config_mgr.current();
+            if peer_ip.is_none() && cfg.settings.rate_limit_per_min > 0 {
+                peer_ip = stream.peer_addr().ok().map(|a| a.ip());
+            }
+        }
+
+        let can_ka = (req_idx + 1 < MAX_KEEPALIVE_REQS) && allow_keepalive();
+        if !handle_one_request(
+            &mut stream,
+            &mut buf,
+            &mut filled,
+            peer_ip,
+            &cfg,
+            limiter,
+            can_ka,
+            req_idx == 0,
+        ) {
+            break;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_one_request(
+    stream: &mut TcpStream,
+    buf: &mut [u8; MAX_REQ_BYTES],
+    filled: &mut usize,
+    peer_ip: Option<IpAddr>,
+    cfg: &RuntimeConfig,
+    limiter: &RateLimiter,
+    allow_ka: bool,
+    is_first: bool,
+) -> bool {
     let req_end = loop {
-        match stream.read(&mut buf[filled..]) {
+        if let Some(end) = find_header_end(&buf[..*filled]) {
+            break end;
+        }
+        if *filled == buf.len() {
+            write_response(stream, RESP_TOO_LARGE);
+            return false;
+        }
+        match stream.read(&mut buf[*filled..]) {
             Ok(0) => {
-                if filled == 0 {
-                    return;
+                if *filled > 0 {
+                    write_response(stream, RESP_BAD_REQUEST);
                 }
-                if let Some(end) = find_header_end(&buf[..filled]) {
-                    break end;
-                }
-                write_response(&mut stream, RESP_BAD_REQUEST);
-                return;
+                return false;
             }
             Ok(n) => {
-                filled += n;
-                if let Some(end) = find_header_end(&buf[..filled]) {
-                    break end;
-                }
-                if filled == buf.len() {
-                    write_response(&mut stream, RESP_TOO_LARGE);
-                    return;
-                }
+                *filled += n;
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
-                write_response(&mut stream, RESP_TIMEOUT);
-                return;
+                if is_first && *filled > 0 {
+                    write_response(stream, RESP_TIMEOUT);
+                }
+                return false;
             }
-            Err(_) => return,
+            Err(_) => return false,
         }
     };
 
-    let (parsed, headers) = parse_request(&buf[..req_end], cfg.settings.api_token.as_deref());
+    let (parsed, headers, req_wants_ka) =
+        parse_request_ex(&buf[..req_end], cfg.settings.api_token.as_deref());
+    let keep_alive = allow_ka && req_wants_ka;
 
-    if let Some(ip) = extract_client_ip(headers, peer_ip, cfg.settings.trust_proxy)
+    if cfg.settings.rate_limit_per_min > 0
+        && let Some(ip) = extract_client_ip(headers, peer_ip, cfg.settings.trust_proxy)
         && !limiter.allow(ip, cfg.settings.rate_limit_per_min, cfg.settings.rate_limit_burst)
     {
-        write_response(&mut stream, RESP_TOO_MANY);
-        return;
+        write_response(stream, RESP_TOO_MANY);
+        return false;
     }
 
-    match parsed {
-        ParseResult::Hello => write_response(&mut stream, RESP_HELLO),
-        ParseResult::BadRequest => write_response(&mut stream, RESP_BAD_REQUEST),
-        ParseResult::Unauthorized => write_response(&mut stream, RESP_UNAUTHORIZED),
-        ParseResult::MethodNotAllowed => write_response(&mut stream, RESP_METHOD_NOT_ALLOWED),
+    let ok = match parsed {
+        ParseResult::Hello => write_response(
+            stream,
+            if keep_alive { RESP_HELLO_KA } else { RESP_HELLO_CLOSE },
+        ),
+        ParseResult::BadRequest => {
+            write_response(stream, RESP_BAD_REQUEST);
+            return false;
+        }
+        ParseResult::Unauthorized => {
+            write_response(stream, RESP_UNAUTHORIZED);
+            return false;
+        }
+        ParseResult::MethodNotAllowed => {
+            write_response(stream, RESP_METHOD_NOT_ALLOWED);
+            return false;
+        }
         ParseResult::Check(service_name) => match cfg.registry.get(service_name) {
             Some(entry) => {
                 let healthy = cfg.registry.check(entry);
-                write_service_response(&mut stream, healthy, service_name);
+                write_service_response(stream, healthy, service_name, keep_alive)
             }
-            None => write_response(&mut stream, RESP_NOT_FOUND),
+            None => write_response(
+                stream,
+                if keep_alive {
+                    RESP_NOT_FOUND_KA
+                } else {
+                    RESP_NOT_FOUND_CLOSE
+                },
+            ),
         },
+    };
+
+    if !ok || !keep_alive {
+        return false;
     }
+
+    // Preserve any pipelined bytes for next iteration
+    let rem = *filled - req_end;
+    if rem > 0 {
+        buf.copy_within(req_end..*filled, 0);
+    }
+    *filled = rem;
+    true
 }
 
 #[cfg(test)]
