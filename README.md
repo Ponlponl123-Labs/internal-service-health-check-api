@@ -216,34 +216,35 @@ Lock-free `AtomicU64` counters rendered into a stack buffer (zero cost when `met
 
 ## Performance & Footprint
 
-### Measured FreeBSD Runtime Footprint (`/usr/bin/time -l`)
+### Measured FreeBSD Runtime Footprint (`/usr/bin/time -l` & `hey -n 10000 -c 50`)
 
 | Metric | Idle | After 40,000 HTTP Requests |
 | --- | --- | --- |
-| **Memory (Max RSS)** | **3.5 MB** (`3,520 KB`) | **3.6 MB** (`3,612 KB`) |
-| **User CPU Time** | **0.00 s** | **0.06 s** (~1.5 µs/req) |
-| **Page Faults / Swaps** | **0 / 0** | **0 / 0** |
+| **Memory (Max RSS)** | **3.5 MB** (`3,520 KB`) | **3.6 MB** (`3,664 KB`) |
+| **User / Kernel CPU Time** | **0.00 s / 0.00 s** | **0.05 s / 0.61 s** (~1.25 µs user/req) |
+| **Throughput (`GET /` & `/dns`)** | — | **~9,702 – 9,786 req/s** (0 errors) |
+| **Page Faults / Swaps** | **0 / 0** | **6 / 0** |
 
-### Micro-Benchmark Summary (`cargo bench`)
+### Micro-Benchmark Summary (`cargo bench`, median of 3 warm runs)
 
 | What it does | Speed | Requests / sec |
 | --- | --- | ---: |
-| **Full HTTP health check** (TCP connect + parse + respond, cached) | **0.21 ms** | **~4,816 req/s** *(1 thread)* |
-| **Request parsing + Bearer auth + Cloudflare IP check** | **0.00011 ms** | **~9,055,961 req/s** |
-| **Cached service status lookup** | **0.00004 ms** | **~24,796,237 req/s** |
-| **Per-IP rate limiter check** | **0.00004 ms** | **~22,628,325 req/s** |
+| **Full HTTP health check** (TCP connect + parse + respond, cached) | **0.17 ms** | **~5,949 req/s** *(1 thread)* |
+| **Request parsing + Bearer auth + Cloudflare IP check** | **0.00015 ms** | **~6,814,788 req/s** |
+| **Cached service status lookup** | **0.00004 ms** | **~27,989,487 req/s** |
+| **Per-IP rate limiter check (fixed-array homelab mode)** | **0.00003 ms** | **~31,824,431 req/s** |
 | **Idle CPU / background wakeups** | **0%** | — |
 
 <details>
-<summary>Raw <code>cargo bench</code> output</summary>
+<summary>Raw <code>cargo bench</code> output (median of 3 runs)</summary>
 
 | Benchmark | Latency | Throughput |
 | --- | ---: | ---: |
-| `http::parse_request + auth` | 110.4 ns/op | 9,055,961 ops/s |
-| `registry::get + cached check` | 40.3 ns/op | 24,796,237 ops/s |
-| `rate_limit::allow (disabled)` | 0.2 ns/op | 4,887,585,533 ops/s |
-| `rate_limit::allow (active)` | 44.2 ns/op | 22,628,325 ops/s |
-| `e2e::loopback_tcp_http_cached` | 207.7 µs/op | 4,816 ops/s |
+| `http::parse_request + auth` | 146.7 ns/op | 6,814,788 ops/s |
+| `registry::get + cached check` | 35.7 ns/op | 27,989,487 ops/s |
+| `rate_limit::allow (disabled)` | 0.2 ns/op | 5,107,252,298 ops/s |
+| `rate_limit::allow (active)` | 31.4 ns/op | 31,824,431 ops/s |
+| `e2e::loopback_tcp_http_cached` | 168.1 µs/op | 5,949 ops/s |
 
 </details>
 
