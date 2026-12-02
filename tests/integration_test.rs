@@ -105,7 +105,7 @@ fn handles_multiple_requests_over_keepalive_connection() {
     let lim_c = std::sync::Arc::clone(&limiter);
     let handle = thread::spawn(move || {
         let (accepted, _) = srv.accept().unwrap();
-        handle_connection_keepalive(accepted, &mgr_c, &lim_c, || true);
+        handle_connection_keepalive(accepted, &mgr_c, &lim_c, None, || true);
     });
 
     let mut client = TcpStream::connect(srv_addr).unwrap();
@@ -128,4 +128,71 @@ fn handles_multiple_requests_over_keepalive_connection() {
     assert!(r2.contains("Connection: close"));
 
     handle.join().unwrap();
+}
+
+#[test]
+fn prometheus_metrics_and_http_status_passthrough() {
+    use internal_service_health_check_api::{
+        http::handle_connection_with_metrics,
+        metrics::Metrics,
+    };
+    use std::thread;
+
+    // Mock upstream HTTP service returning 204 No Content
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream_port = upstream.local_addr().unwrap().port();
+    thread::spawn(move || {
+        if let Ok((mut s, _)) = upstream.accept() {
+            let mut b = [0u8; 256];
+            let _ = s.read(&mut b);
+            let _ = s.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+        }
+    });
+
+    let settings = ServerSettings {
+        metrics_enabled: true,
+        rate_limit_per_min: 0,
+        ..Default::default()
+    };
+    let cfg = RuntimeConfig {
+        settings,
+        registry: ServiceRegistry::from_entries(
+            vec![ServiceEntry::with_options(
+                "API".into(),
+                "127.0.0.1".into(),
+                upstream_port,
+                Protocol::Http,
+                Some("/ready".into()),
+                true,
+            )],
+            RegistryConfig {
+                timeout: Duration::from_millis(500),
+                cache_ttl: Duration::from_secs(5),
+                dns_ttl: Duration::from_secs(30),
+            },
+        ),
+    };
+    let limiter = RateLimiter::new();
+    let metrics = Metrics::new();
+
+    let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+    let srv_addr = srv.local_addr().unwrap();
+
+    let send = |req: &[u8]| -> String {
+        let mut client = TcpStream::connect(srv_addr).unwrap();
+        let (accepted, _) = srv.accept().unwrap();
+        client.write_all(req).unwrap();
+        handle_connection_with_metrics(accepted, &cfg, &limiter, Some(&metrics));
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        resp
+    };
+
+    let r_api = send(b"GET /api HTTP/1.1\r\n\r\n");
+    assert!(r_api.starts_with("HTTP/1.1 204 No Content\r\n"));
+
+    let r_metrics = send(b"GET /metrics HTTP/1.1\r\n\r\n");
+    assert!(r_metrics.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(r_metrics.contains("ishc_requests_healthy_total 1\n"));
+    assert!(r_metrics.contains("ishc_probes_executed_total 1\n"));
 }

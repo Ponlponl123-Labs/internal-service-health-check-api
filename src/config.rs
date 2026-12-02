@@ -1,4 +1,10 @@
-use crate::health_check::{Protocol, RegistryConfig, ServiceEntry, ServiceRegistry, is_valid_host, is_valid_service_name};
+use crate::{
+    health_check::{
+        Protocol, RegistryConfig, ServiceEntry, ServiceRegistry, is_valid_host,
+        is_valid_service_name,
+    },
+    rate_limit::DEFAULT_BUCKET_SIZE,
+};
 use std::{
     collections::HashMap,
     env, fs,
@@ -23,6 +29,10 @@ pub struct ServerSettings {
     pub trust_proxy: bool,
     pub rate_limit_per_min: u32,
     pub rate_limit_burst: u32,
+    pub massive_rate_limit_bucket: bool,
+    pub rate_limit_bucket_size: usize,
+    pub metrics_enabled: bool,
+    pub metrics_path: String,
     pub reload_interval: Duration,
     pub registry_config: RegistryConfig,
 }
@@ -42,6 +52,10 @@ impl Default for ServerSettings {
             trust_proxy: false,
             rate_limit_per_min: 60,
             rate_limit_burst: 15,
+            massive_rate_limit_bucket: false,
+            rate_limit_bucket_size: DEFAULT_BUCKET_SIZE,
+            metrics_enabled: false,
+            metrics_path: "metrics".to_string(),
             reload_interval: Duration::from_millis(5000),
             registry_config: RegistryConfig::default(),
         }
@@ -84,6 +98,7 @@ impl ConfigManager {
                     || k.ends_with("_HEALTH_PORT")
                     || k.ends_with("_HEALTH_TYPE")
                     || k.ends_with("_HEALTH_PATH")
+                    || k.ends_with("_HEALTH_PASSTHROUGH_STATUS")
             })
             .collect();
         let (runtime, last_modified) = Self::build_runtime(config_path.as_deref(), &env_vars)
@@ -212,6 +227,7 @@ pub struct RawService {
     pub port: Option<u16>,
     pub protocol: Option<Protocol>,
     pub path: Option<String>,
+    pub passthrough_status: bool,
 }
 
 fn parse_env_only(env_vars: &[(String, String)]) -> (ServerSettings, Vec<ServiceEntry>) {
@@ -246,6 +262,12 @@ fn parse_env_raw(env_vars: &[(String, String)]) -> (ServerSettings, HashMap<Stri
             && !v.is_empty()
         {
             map.entry(prefix.to_ascii_uppercase()).or_default().path = Some(v.clone());
+        } else if let Some(prefix) = k.strip_suffix("_HEALTH_PASSTHROUGH_STATUS")
+            && is_valid_service_name(prefix)
+        {
+            map.entry(prefix.to_ascii_uppercase())
+                .or_default()
+                .passthrough_status = v.eq_ignore_ascii_case("true") || v == "1";
         }
     }
 
@@ -297,6 +319,25 @@ fn apply_env_overrides(env_vars: &[(String, String)], s: &mut ServerSettings) {
                     s.rate_limit_burst = b;
                 }
             }
+            "ISHC_MASSIVE_RATE_LIMIT_BUCKET" => {
+                s.massive_rate_limit_bucket = v.eq_ignore_ascii_case("true") || v == "1";
+            }
+            "ISHC_RATE_LIMIT_BUCKET_SIZE" => {
+                if let Ok(sz) = v.parse::<usize>()
+                    && sz > 0
+                {
+                    s.rate_limit_bucket_size = sz;
+                }
+            }
+            "ISHC_METRICS_ENABLED" => {
+                s.metrics_enabled = v.eq_ignore_ascii_case("true") || v == "1";
+            }
+            "ISHC_METRICS_PATH" => {
+                let clean = v.trim().trim_start_matches('/');
+                if is_valid_service_name(clean) {
+                    s.metrics_path = clean.to_string();
+                }
+            }
             "ISHC_CONFIG_RELOAD_INTERVAL_MS" => {
                 if let Ok(ms) = v.parse::<u64>() {
                     s.reload_interval = Duration::from_millis(ms);
@@ -328,7 +369,14 @@ fn build_entries(map: HashMap<String, RawService>) -> Vec<ServiceEntry> {
             let host = raw.host?;
             let protocol = raw.protocol?;
             let port = raw.port.or_else(|| protocol.default_port())?;
-            Some(ServiceEntry::with_path(name, host, port, protocol, raw.path))
+            Some(ServiceEntry::with_options(
+                name,
+                host,
+                port,
+                protocol,
+                raw.path,
+                raw.passthrough_status,
+            ))
         })
         .collect()
 }
@@ -399,6 +447,24 @@ pub fn apply_toml(
                 "trust_proxy" => settings.trust_proxy = parse_toml_bool(val, line_no)?,
                 "rate_limit_per_min" => settings.rate_limit_per_min = parse_toml_int(val, line_no)? as u32,
                 "rate_limit_burst" => settings.rate_limit_burst = parse_toml_int(val, line_no)? as u32,
+                "massive_rate_limit_bucket" => {
+                    settings.massive_rate_limit_bucket = parse_toml_bool(val, line_no)?;
+                }
+                "rate_limit_bucket_size" => {
+                    let sz = parse_toml_int(val, line_no)? as usize;
+                    if sz > 0 {
+                        settings.rate_limit_bucket_size = sz;
+                    }
+                }
+                "metrics_enabled" => settings.metrics_enabled = parse_toml_bool(val, line_no)?,
+                "metrics_path" => {
+                    let p = parse_toml_str(val, line_no)?;
+                    let clean = p.trim().trim_start_matches('/');
+                    if !is_valid_service_name(clean) {
+                        return Err(format!("line {}: invalid metrics_path '{p}'", line_no + 1));
+                    }
+                    settings.metrics_path = clean.to_string();
+                }
                 "reload_interval_ms" => {
                     settings.reload_interval = Duration::from_millis(parse_toml_int(val, line_no)?);
                 }
@@ -446,6 +512,9 @@ pub fn apply_toml(
                     "path" => {
                         let p = parse_toml_str(val, line_no)?;
                         entry.path = Some(p);
+                    }
+                    "passthrough_status" => {
+                        entry.passthrough_status = parse_toml_bool(val, line_no)?;
                     }
                     _ => {}
                 }

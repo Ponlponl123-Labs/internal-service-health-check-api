@@ -63,18 +63,30 @@ enum TargetAddr {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbeOutcome {
+    pub healthy: bool,
+    pub status_code: Option<u16>,
+    pub cached: bool,
+}
+
 #[derive(Debug, Default)]
 struct ProbeState {
     in_flight: bool,
-    last: Option<(bool, Instant)>,
+    last: Option<(bool, Option<u16>, Instant)>,
 }
 
 #[derive(Debug)]
 pub struct ServiceEntry {
     name: Box<str>,
     protocol: Protocol,
+    passthrough_status: bool,
     path: Option<Box<str>>,
     target: TargetAddr,
+    resp_ok_ka: Box<[u8]>,
+    resp_ok_close: Box<[u8]>,
+    resp_err_ka: Box<[u8]>,
+    resp_err_close: Box<[u8]>,
     probe_lock: Mutex<ProbeState>,
     probe_cvar: Condvar,
 }
@@ -119,9 +131,27 @@ pub fn is_valid_host(host: &str) -> bool {
         && bytes.iter().all(|&b| !b.is_ascii_control() && !b.is_ascii_whitespace())
 }
 
+fn build_static_service_resp(service_name: &str, healthy: bool, keep_alive: bool) -> Box<[u8]> {
+    let (status, suffix, body_len) = if healthy {
+        ("200 OK", "is healthy", 19 + service_name.len())
+    } else {
+        (
+            "503 Service Unavailable",
+            "is not responding",
+            26 + service_name.len(),
+        )
+    };
+    let conn = if keep_alive { "keep-alive" } else { "close" };
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {body_len}\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nCache-Control: no-store\r\nConnection: {conn}\r\n\r\nService {service_name} {suffix}"
+    )
+    .into_bytes()
+    .into_boxed_slice()
+}
+
 impl ServiceEntry {
     pub fn new(name: String, host: String, port: u16, protocol: Protocol) -> Self {
-        Self::with_path(name, host, port, protocol, None)
+        Self::with_options(name, host, port, protocol, None, false)
     }
 
     pub fn with_path(
@@ -131,6 +161,23 @@ impl ServiceEntry {
         protocol: Protocol,
         path: Option<String>,
     ) -> Self {
+        Self::with_options(name, host, port, protocol, path, false)
+    }
+
+    pub fn with_options(
+        name: String,
+        host: String,
+        port: u16,
+        protocol: Protocol,
+        path: Option<String>,
+        passthrough_status: bool,
+    ) -> Self {
+        let lower_name = name.to_ascii_lowercase();
+        let resp_ok_ka = build_static_service_resp(&lower_name, true, true);
+        let resp_ok_close = build_static_service_resp(&lower_name, true, false);
+        let resp_err_ka = build_static_service_resp(&lower_name, false, true);
+        let resp_err_close = build_static_service_resp(&lower_name, false, false);
+
         let target = if let Ok(ip) = host.parse::<IpAddr>() {
             TargetAddr::Static(SocketAddr::new(ip, port))
         } else {
@@ -152,10 +199,25 @@ impl ServiceEntry {
         Self {
             name: name.into_boxed_str(),
             protocol,
+            passthrough_status: passthrough_status && protocol == Protocol::Http,
             path: clean_path,
             target,
+            resp_ok_ka,
+            resp_ok_close,
+            resp_err_ka,
+            resp_err_close,
             probe_lock: Mutex::new(ProbeState::default()),
             probe_cvar: Condvar::new(),
+        }
+    }
+
+    #[inline]
+    pub fn prebuilt_response(&self, healthy: bool, keep_alive: bool) -> &[u8] {
+        match (healthy, keep_alive) {
+            (true, true) => &self.resp_ok_ka,
+            (true, false) => &self.resp_ok_close,
+            (false, true) => &self.resp_err_ka,
+            (false, false) => &self.resp_err_close,
         }
     }
 }
@@ -202,15 +264,23 @@ impl ServiceRegistry {
     }
 
     pub fn check(&self, entry: &ServiceEntry) -> bool {
+        self.check_detailed(entry).healthy
+    }
+
+    pub fn check_detailed(&self, entry: &ServiceEntry) -> ProbeOutcome {
         // Fast path + stale-while-revalidate + singleflight coalescing
         {
             let mut state = entry.probe_lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if !self.cache_ttl.is_zero()
-                    && let Some((healthy, checked_at)) = state.last
+                    && let Some((healthy, status_code, checked_at)) = state.last
                     && checked_at.elapsed() < self.cache_ttl
                 {
-                    return healthy;
+                    return ProbeOutcome {
+                        healthy,
+                        status_code,
+                        cached: true,
+                    };
                 }
                 if !state.in_flight {
                     state.in_flight = true;
@@ -218,9 +288,13 @@ impl ServiceRegistry {
                 }
                 // Another worker is already refreshing; return recent result instead of stalling pool
                 if !self.cache_ttl.is_zero()
-                    && let Some((healthy, _)) = state.last
+                    && let Some((healthy, status_code, _)) = state.last
                 {
-                    return healthy;
+                    return ProbeOutcome {
+                        healthy,
+                        status_code,
+                        cached: true,
+                    };
                 }
                 state = entry
                     .probe_cvar
@@ -229,37 +303,44 @@ impl ServiceRegistry {
             }
         }
 
-        let healthy = self.probe_uncached(entry);
+        let (healthy, status_code) = self.probe_uncached(entry);
 
         let mut state = entry.probe_lock.lock().unwrap_or_else(|e| e.into_inner());
         state.in_flight = false;
-        state.last = Some((healthy, Instant::now()));
+        state.last = Some((healthy, status_code, Instant::now()));
         entry.probe_cvar.notify_all();
-        healthy
+        ProbeOutcome {
+            healthy,
+            status_code,
+            cached: false,
+        }
     }
 
-    fn probe_uncached(&self, entry: &ServiceEntry) -> bool {
+    fn probe_uncached(&self, entry: &ServiceEntry) -> (bool, Option<u16>) {
         let Some(addr) = self.resolve_target(&entry.target) else {
-            return false;
+            return (false, None);
         };
         match entry.protocol {
-            Protocol::Tcp => TcpStream::connect_timeout(&addr, self.timeout).is_ok(),
-            Protocol::Udp => check_udp_health(addr, self.timeout),
+            Protocol::Tcp => (TcpStream::connect_timeout(&addr, self.timeout).is_ok(), None),
+            Protocol::Udp => (check_udp_health(addr, self.timeout), None),
             Protocol::Http => {
                 let host_hdr = match &entry.target {
                     TargetAddr::Dynamic { host, .. } => Some(host.as_ref()),
                     TargetAddr::Static(_) => None,
                 };
-                check_http_health(
+                let code = check_http_status(
                     addr,
                     host_hdr,
                     entry.path.as_deref().unwrap_or("/"),
                     self.timeout,
-                )
+                );
+                let healthy = matches!(code, Some(200..=399));
+                let passthrough = if entry.passthrough_status { code } else { None };
+                (healthy, passthrough)
             }
-            Protocol::Dns => check_dns_health(addr, self.timeout),
-            Protocol::Redis => check_redis_health(addr, self.timeout),
-            Protocol::Icmp => check_icmp_health(addr.ip(), self.timeout),
+            Protocol::Dns => (check_dns_health(addr, self.timeout), None),
+            Protocol::Redis => (check_redis_health(addr, self.timeout), None),
+            Protocol::Icmp => (check_icmp_health(addr.ip(), self.timeout), None),
         }
     }
 
@@ -304,17 +385,15 @@ fn check_udp_health(addr: SocketAddr, timeout: Duration) -> bool {
     socket.recv(&mut buf).is_ok()
 }
 
-fn check_http_health(addr: SocketAddr, host: Option<&str>, path: &str, timeout: Duration) -> bool {
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
-        return false;
-    };
+fn check_http_status(addr: SocketAddr, host: Option<&str>, path: &str, timeout: Duration) -> Option<u16> {
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let _ = stream.set_nodelay(true);
 
     let mut req_buf = [0u8; 512];
     let mut cursor = std::io::Cursor::new(&mut req_buf[..]);
-    let write_res = match host {
+    match host {
         Some(h) => write!(
             cursor,
             "GET {path} HTTP/1.1\r\nHost: {h}\r\nUser-Agent: ishc/1.0\r\nConnection: close\r\n\r\n"
@@ -324,21 +403,19 @@ fn check_http_health(addr: SocketAddr, host: Option<&str>, path: &str, timeout: 
             "GET {path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ishc/1.0\r\nConnection: close\r\n\r\n",
             addr.ip()
         ),
-    };
-    if write_res.is_err() {
-        return false;
     }
+    .ok()?;
     let req_len = cursor.position() as usize;
-    if stream.write_all(&req_buf[..req_len]).is_err() {
-        return false;
-    }
+    stream.write_all(&req_buf[..req_len]).ok()?;
 
     let mut resp = [0u8; 32];
-    let Ok(n) = stream.read(&mut resp) else {
-        return false;
-    };
-    // Match "HTTP/1.x 2xx" or "HTTP/1.x 3xx"
-    n >= 12 && resp.starts_with(b"HTTP/1.") && matches!(resp[9], b'2' | b'3')
+    let n = stream.read(&mut resp).ok()?;
+    if n < 12 || !resp.starts_with(b"HTTP/1.") {
+        return None;
+    }
+    let code_str = std::str::from_utf8(&resp[9..12]).ok()?;
+    let code = code_str.parse::<u16>().ok()?;
+    (100..=599).contains(&code).then_some(code)
 }
 
 fn check_dns_health(addr: SocketAddr, timeout: Duration) -> bool {

@@ -29,10 +29,11 @@ Returns only:  200 OK ("Service postgres is healthy")
 
 - **The Problem**: I needed external monitoring bots to check whether my internal databases and private LAN/cluster services were up — without opening database ports to the public internet, and while running on tight resources (Kubernetes pods, Docker containers, and a low-power pfSense box on a small UPS).
 - **Why I Left Go**: This project originally started in Go ([internal-health-check-api](https://github.com/Ponlponl123-Labs/internal-health-check-api)) for Docker/Kubernetes, but after running for long periods without a reboot, it ran into recurring CPU spikes and unnecessary idle wakeups.
-- **The Fix & Research**: Rebuilt from scratch in **zero-dependency Rust (`std`-only)** with no web framework and no garbage collector:
-  - Stack-allocated HTTP parsing + adaptive HTTP/1.1 keep-alive (eliminates per-request heap allocs and TCP `TIME_WAIT` churn).
-  - Fixed-size `12 KB` rate limiter + `64 KB` worker stacks + lazy `mtime` TOML live-reload (`0` background threads, `0%` idle CPU).
-  - Result caching with stale-while-revalidate + TTL DNS cache so bursty external monitors don't hammer internal databases or drain UPS battery.
+- **The Fix & Research**: Rebuilt from scratch in **zero-dependency Rust (`std`-only)** using **1990s systems/game-dev discipline** (no web framework, no GC, fixed memory):
+  - **Pre-baked responses & stack-only I/O**: Static `200`/`503` HTTP responses are built once at config load; runtime hot path is a `[u8; 2048]` stack buffer + single `write_all` (zero per-request heap allocations or formatting).
+  - **Fixed flat arrays & bitmasks**: Homelab rate limiter uses a lazy `12 KB` power-of-2 array with `& mask` + `u32` fixed-point math (or toggle `massive_rate_limit_bucket = true` for enterprise `HashMap` scale), `64 KB` worker stacks, and lazy `mtime` TOML reload (`0` background threads, `0%` idle CPU).
+  - **Zero-cost toggles**: Disabled features (like `metrics_enabled = false` or `rate_limit_per_min = 0`) skip atomics and syscalls completely.
+  - **Adaptive Keep-Alive & SWR**: Reuses HTTP/1.1 connections (up to `256` reqs/conn) to prevent TCP `TIME_WAIT` churn, while stale-while-revalidate + TTL DNS cache stop bursty monitors from hammering internal databases.
 
 ---
 
@@ -103,6 +104,7 @@ Download directly from [GitHub Releases](https://github.com/Ponlponl123-Labs/int
 | --- | --- | --- |
 | `GET /` | `200 OK` (`Hello World!`) | — |
 | `GET /<service>` | `200 OK` (`Service <name> is healthy`) | `503 Service Unavailable` (`Service <name> is not responding`) |
+| `GET /metrics` | `200 OK` (Prometheus text, when `metrics_enabled = true`) | `404 Not Found` (when disabled) |
 | Unknown service | — | `404 Not Found` (`Service not found`) |
 | Bad/missing token | — | `401 Unauthorized` |
 | Rate limit hit | — | `429 Too Many Requests` (`Retry-After: 5`) |
@@ -147,6 +149,10 @@ max_queue = 64
 trust_proxy = true          # Uses CF-Connecting-IP > X-Real-IP > X-Forwarded-For
 rate_limit_per_min = 60     # 0 = disabled
 rate_limit_burst = 15
+massive_rate_limit_bucket = false # false = fixed 12 KB homelab array; true = enterprise HashMap
+rate_limit_bucket_size = 512      # fixed slots when massive_rate_limit_bucket = false (16..65536)
+metrics_enabled = false     # true = expose Prometheus metrics (0 overhead when false)
+metrics_path = "/metrics"
 reload_interval_ms = 5000   # 0 = disable live reload
 
 [health]
@@ -164,6 +170,7 @@ host = "10.0.0.7"
 port = 8080
 type = "HTTP"
 path = "/health"
+passthrough_status = false  # true = forward upstream HTTP status code directly
 
 [services.redis]
 host = "10.0.0.6"
@@ -187,11 +194,23 @@ Env vars override `config.toml` at startup (service env vars are static; `config
 | `ISHC_API_TOKEN` | *(empty)* | Optional Bearer token for all endpoints |
 | `ISHC_TRUST_PROXY` | `false` | Trust `CF-Connecting-IP` / `X-Real-IP` / `X-Forwarded-For` |
 | `ISHC_RATE_LIMIT_PER_MIN` / `ISHC_RATE_LIMIT_BURST` | `60` / `15` | Per-IP rate limit (`0` disables) |
+| `ISHC_MASSIVE_RATE_LIMIT_BUCKET` | `false` | `false` = fixed-size homelab table; `true` = dynamic `HashMap` for enterprise scale |
+| `ISHC_RATE_LIMIT_BUCKET_SIZE` | `512` | Fixed table slots when `massive_rate_limit_bucket = false` (`16`–`65536`) |
+| `ISHC_METRICS_ENABLED` / `ISHC_METRICS_PATH` | `false` / `/metrics` | Toggle lightweight Prometheus metrics endpoint |
 | `ISHC_CONFIG_RELOAD_INTERVAL_MS` | `5000` | Min interval between `config.toml` mtime checks |
 | `ISHC_HEALTH_TIMEOUT_MS` | `2000` | Probe timeout (`100`–`10000` ms) |
 | `ISHC_HEALTH_CACHE_TTL_MS` | `1000` | Result cache TTL (`0`–`60000` ms) |
 | `ISHC_DNS_CACHE_TTL_MS` | `30000` | DNS cache TTL (`1000`–`3600000` ms) |
-| `{NAME}_HEALTH_HOST` / `_PORT` / `_TYPE` / `_PATH` | — | Define services via env (e.g. `DB_HEALTH_HOST=10.0.0.5`) |
+| `{NAME}_HEALTH_HOST` / `_PORT` / `_TYPE` / `_PATH` / `_PASSTHROUGH_STATUS` | — | Define services via env (`_PASSTHROUGH_STATUS=true` forwards upstream HTTP status) |
+
+### 3. Prometheus Metrics (`metrics_enabled = true`)
+
+Lock-free `AtomicU64` counters rendered into a stack buffer (zero cost when `metrics_enabled = false`):
+
+- `ishc_uptime_seconds`, `ishc_services_configured`
+- `ishc_requests_total`, `ishc_requests_healthy_total`, `ishc_requests_unhealthy_total`
+- `ishc_requests_rate_limited_total`, `ishc_requests_unauthorized_total`
+- `ishc_probes_executed_total`, `ishc_probes_cached_total`
 
 ---
 
@@ -231,3 +250,17 @@ Env vars override `config.toml` at startup (service env vars are static; `config
 - **Minimal hardware**: Runs comfortably on **1 CPU core** and **< 10 MB RAM** (ideal for low-power pfSense boxes on a small UPS).
 - **Micro-benchmark environment**: Windows, 13th Gen Intel Core i9-13900HX (24 cores / 32 threads), 31.7 GB RAM, single-threaded (`cargo bench`).
 - **Build from source**: `cargo build --release` (Rust 1.85+ / edition 2024, zero external dependencies).
+
+---
+
+## Tips & Tricks (Lightest Weight Config)
+
+For absolute minimum RAM, CPU, and UPS battery drain (e.g. behind HAProxy/Cloudflare that already handles rate limiting):
+
+- **Use IP addresses instead of hostnames** (`host = "10.0.0.5"`): avoids DNS `getaddrinfo` lookups and DNS cache mutexes completely.
+- **Set `rate_limit_per_min = 0`** if HAProxy/Cloudflare already rate-limits: skips `peer_addr()` syscall, proxy header IP parsing, and allocates **0 bytes** for the rate-limiter table.
+- **Keep `metrics_enabled = false`**: skips all `AtomicU64` counter updates on the hot path.
+- **Set `threads = 1` (or `single_threaded = true`)**: eliminates extra `64 KB` worker thread stacks (use `threads = 1` if you want HTTP/1.1 keep-alive; `single_threaded = true` for zero-thread mode).
+- **Raise `cache_ttl_ms`** (e.g. `2000`–`5000` ms): serves bursts from RAM and lets NIC/target services stay idle longer.
+- **Set `reload_interval_ms = 0`** in production if you don't edit `config.toml` live: skips periodic `stat()` checks.
+- **Prefer `TCP` / `REDIS` over `ICMP`**: `ICMP` spawns OS `ping`, while `TCP`/`REDIS` run in-process with zero process creation.

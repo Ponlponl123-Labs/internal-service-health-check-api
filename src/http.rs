@@ -1,6 +1,7 @@
 use crate::{
     config::{ConfigManager, RuntimeConfig},
-    health_check::is_valid_service_name,
+    health_check::{ProbeOutcome, ServiceEntry, is_valid_service_name},
+    metrics::Metrics,
     rate_limit::RateLimiter,
 };
 use std::{
@@ -230,19 +231,66 @@ fn write_response(stream: &mut TcpStream, bytes: &[u8]) -> bool {
     stream.write_all(bytes).is_ok()
 }
 
-fn write_service_response(stream: &mut TcpStream, healthy: bool, service_name: &str, keep_alive: bool) -> bool {
-    let mut stack_buf = [0u8; 640];
-    let (status, suffix, body_len) = if healthy {
-        ("200 OK", "is healthy", 19 + service_name.len())
-    } else {
-        ("503 Service Unavailable", "is not responding", 26 + service_name.len())
+#[inline]
+fn reason_phrase(code: u16) -> &'static str {
+    match code {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "Status",
+    }
+}
+
+fn write_service_response(
+    stream: &mut TcpStream,
+    entry: &ServiceEntry,
+    outcome: ProbeOutcome,
+    service_name: &str,
+    keep_alive: bool,
+) -> bool {
+    let Some(code) = outcome.status_code else {
+        return write_response(stream, entry.prebuilt_response(outcome.healthy, keep_alive));
     };
+
+    let mut stack_buf = [0u8; 640];
     let conn = if keep_alive { "keep-alive" } else { "close" };
     let mut cursor = Cursor::new(&mut stack_buf[..]);
-    let res = write!(
-        cursor,
-        "HTTP/1.1 {status}\r\nContent-Length: {body_len}\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nCache-Control: no-store\r\nConnection: {conn}\r\n\r\nService {service_name} {suffix}"
-    );
+    let reason = reason_phrase(code);
+
+    let res = if code == 204 || code == 304 || (100..200).contains(&code) {
+        write!(
+            cursor,
+            "HTTP/1.1 {code} {reason}\r\nContent-Length: 0\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nCache-Control: no-store\r\nConnection: {conn}\r\n\r\n"
+        )
+    } else {
+        let mut body_buf = [0u8; 128];
+        let mut body_cur = Cursor::new(&mut body_buf[..]);
+        let _ = write!(body_cur, "Service {service_name} responded with HTTP {code}");
+        let body_len = body_cur.position() as usize;
+        let body = std::str::from_utf8(&body_buf[..body_len]).unwrap_or("");
+        write!(
+            cursor,
+            "HTTP/1.1 {code} {reason}\r\nContent-Length: {body_len}\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nCache-Control: no-store\r\nConnection: {conn}\r\n\r\n{body}"
+        )
+    };
+
     if res.is_ok() {
         let len = cursor.position() as usize;
         write_response(stream, &stack_buf[..len])
@@ -251,7 +299,41 @@ fn write_service_response(stream: &mut TcpStream, healthy: bool, service_name: &
     }
 }
 
-pub fn handle_connection(mut stream: TcpStream, cfg: &RuntimeConfig, limiter: &RateLimiter) {
+fn write_metrics_response(
+    stream: &mut TcpStream,
+    metrics: &Metrics,
+    services_len: usize,
+    keep_alive: bool,
+) -> bool {
+    let mut body_buf = [0u8; 1024];
+    let Some(body_len) = metrics.render_prometheus(services_len, &mut body_buf) else {
+        return false;
+    };
+    let conn = if keep_alive { "keep-alive" } else { "close" };
+    let mut hdr_buf = [0u8; 384];
+    let mut hdr_cur = Cursor::new(&mut hdr_buf[..]);
+    if write!(
+        hdr_cur,
+        "HTTP/1.1 200 OK\r\nContent-Length: {body_len}\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nConnection: {conn}\r\n\r\n"
+    )
+    .is_err()
+    {
+        return false;
+    }
+    let hdr_len = hdr_cur.position() as usize;
+    write_response(stream, &hdr_buf[..hdr_len]) && write_response(stream, &body_buf[..body_len])
+}
+
+pub fn handle_connection(stream: TcpStream, cfg: &RuntimeConfig, limiter: &RateLimiter) {
+    handle_connection_with_metrics(stream, cfg, limiter, None);
+}
+
+pub fn handle_connection_with_metrics(
+    mut stream: TcpStream,
+    cfg: &RuntimeConfig,
+    limiter: &RateLimiter,
+    metrics: Option<&Metrics>,
+) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_nodelay(true);
@@ -263,13 +345,24 @@ pub fn handle_connection(mut stream: TcpStream, cfg: &RuntimeConfig, limiter: &R
 
     let mut buf = [0u8; MAX_REQ_BYTES];
     let mut filled = 0usize;
-    let _ = handle_one_request(&mut stream, &mut buf, &mut filled, peer_ip, cfg, limiter, false, true);
+    let _ = handle_one_request(
+        &mut stream,
+        &mut buf,
+        &mut filled,
+        peer_ip,
+        cfg,
+        limiter,
+        metrics,
+        false,
+        true,
+    );
 }
 
 pub fn handle_connection_keepalive<F>(
     mut stream: TcpStream,
     config_mgr: &ConfigManager,
     limiter: &RateLimiter,
+    metrics: Option<&Metrics>,
     allow_keepalive: F,
 ) where
     F: Fn() -> bool,
@@ -309,6 +402,7 @@ pub fn handle_connection_keepalive<F>(
             peer_ip,
             &cfg,
             limiter,
+            metrics,
             can_ka,
             req_idx == 0,
         ) {
@@ -325,6 +419,7 @@ fn handle_one_request(
     peer_ip: Option<IpAddr>,
     cfg: &RuntimeConfig,
     limiter: &RateLimiter,
+    metrics: Option<&Metrics>,
     allow_ka: bool,
     is_first: bool,
 ) -> bool {
@@ -357,14 +452,33 @@ fn handle_one_request(
         }
     };
 
+    let active_metrics = if cfg.settings.metrics_enabled {
+        metrics
+    } else {
+        None
+    };
+
+    if let Some(m) = active_metrics {
+        Metrics::inc(&m.requests_total);
+    }
+
     let (parsed, headers, req_wants_ka) =
         parse_request_ex(&buf[..req_end], cfg.settings.api_token.as_deref());
     let keep_alive = allow_ka && req_wants_ka;
 
     if cfg.settings.rate_limit_per_min > 0
         && let Some(ip) = extract_client_ip(headers, peer_ip, cfg.settings.trust_proxy)
-        && !limiter.allow(ip, cfg.settings.rate_limit_per_min, cfg.settings.rate_limit_burst)
+        && !limiter.allow_with_mode(
+            ip,
+            cfg.settings.rate_limit_per_min,
+            cfg.settings.rate_limit_burst,
+            cfg.settings.massive_rate_limit_bucket,
+            cfg.settings.rate_limit_bucket_size,
+        )
     {
+        if let Some(m) = active_metrics {
+            Metrics::inc(&m.requests_rate_limited);
+        }
         write_response(stream, RESP_TOO_MANY);
         return false;
     }
@@ -379,6 +493,9 @@ fn handle_one_request(
             return false;
         }
         ParseResult::Unauthorized => {
+            if let Some(m) = active_metrics {
+                Metrics::inc(&m.requests_unauthorized);
+            }
             write_response(stream, RESP_UNAUTHORIZED);
             return false;
         }
@@ -386,20 +503,40 @@ fn handle_one_request(
             write_response(stream, RESP_METHOD_NOT_ALLOWED);
             return false;
         }
-        ParseResult::Check(service_name) => match cfg.registry.get(service_name) {
-            Some(entry) => {
-                let healthy = cfg.registry.check(entry);
-                write_service_response(stream, healthy, service_name, keep_alive)
+        ParseResult::Check(service_name) => {
+            if let Some(m) = active_metrics
+                && service_name.eq_ignore_ascii_case(&cfg.settings.metrics_path)
+            {
+                write_metrics_response(stream, m, cfg.registry.len(), keep_alive)
+            } else {
+                match cfg.registry.get(service_name) {
+                    Some(entry) => {
+                        let outcome = cfg.registry.check_detailed(entry);
+                        if let Some(m) = active_metrics {
+                            if outcome.cached {
+                                Metrics::inc(&m.probes_cached);
+                            } else {
+                                Metrics::inc(&m.probes_executed);
+                            }
+                            if outcome.healthy {
+                                Metrics::inc(&m.requests_healthy);
+                            } else {
+                                Metrics::inc(&m.requests_unhealthy);
+                            }
+                        }
+                        write_service_response(stream, entry, outcome, service_name, keep_alive)
+                    }
+                    None => write_response(
+                        stream,
+                        if keep_alive {
+                            RESP_NOT_FOUND_KA
+                        } else {
+                            RESP_NOT_FOUND_CLOSE
+                        },
+                    ),
+                }
             }
-            None => write_response(
-                stream,
-                if keep_alive {
-                    RESP_NOT_FOUND_KA
-                } else {
-                    RESP_NOT_FOUND_CLOSE
-                },
-            ),
-        },
+        }
     };
 
     if !ok || !keep_alive {

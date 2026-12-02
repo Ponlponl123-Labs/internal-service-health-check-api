@@ -1,7 +1,8 @@
 use internal_service_health_check_api::{
     ThreadPool,
     config::ConfigManager,
-    http::{handle_connection, handle_connection_keepalive},
+    http::{handle_connection_keepalive, handle_connection_with_metrics},
+    metrics::Metrics,
     rate_limit::RateLimiter,
 };
 use std::{net::TcpListener, sync::Arc};
@@ -9,6 +10,7 @@ use std::{net::TcpListener, sync::Arc};
 fn main() {
     let config_mgr = Arc::new(ConfigManager::load());
     let limiter = Arc::new(RateLimiter::new());
+    let metrics = Arc::new(Metrics::new());
     let initial = config_mgr.current();
 
     let bind_addr = format!("{}:{}", initial.settings.host, initial.settings.port);
@@ -16,17 +18,18 @@ fn main() {
     let local_port = listener.local_addr().map(|a| a.port()).unwrap_or(initial.settings.port);
 
     println!(
-        "Listening on {}:{} ({} services, single_threaded={})",
+        "Listening on {}:{} ({} services, single_threaded={}, metrics={})",
         initial.settings.host,
         local_port,
         initial.registry.len(),
-        initial.settings.single_threaded
+        initial.settings.single_threaded,
+        initial.settings.metrics_enabled
     );
 
     if initial.settings.single_threaded {
         for stream in listener.incoming().flatten() {
             let cfg = config_mgr.current();
-            handle_connection(stream, &cfg, &limiter);
+            handle_connection_with_metrics(stream, &cfg, &limiter, Some(&metrics));
         }
     } else {
         let pool = Arc::new(ThreadPool::new(
@@ -36,9 +39,10 @@ fn main() {
         for stream in listener.incoming().flatten() {
             let mgr = Arc::clone(&config_mgr);
             let lim = Arc::clone(&limiter);
+            let met = Arc::clone(&metrics);
             let pool_ref = Arc::clone(&pool);
             let _ = pool.try_execute(move || {
-                handle_connection_keepalive(stream, &mgr, &lim, || !pool_ref.has_pending());
+                handle_connection_keepalive(stream, &mgr, &lim, Some(&met), || !pool_ref.has_pending());
             });
         }
     }

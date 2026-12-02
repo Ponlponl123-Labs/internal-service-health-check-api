@@ -19,6 +19,15 @@ trust_proxy = true
 rate_limit_per_min = 60
 rate_limit_burst = 15
 
+# Homelab mode (false): fixed-size flat array (rate_limit_bucket_size slots, ~12 KB at 512)
+# Enterprise mode (true): dynamic HashMap for massive unique IP volume
+massive_rate_limit_bucket = false
+rate_limit_bucket_size = 512
+
+# Lightweight Prometheus metrics endpoint (default: false)
+metrics_enabled = false
+metrics_path = "/metrics"
+
 # Minimum interval (ms) between config file mtime checks (0 = disable live reload)
 reload_interval_ms = 5000
 
@@ -36,6 +45,8 @@ host = "example.com"
 port = 80
 type = "HTTP"
 path = "/"
+# Optional (HTTP only): return upstream HTTP status code directly instead of 200/503
+passthrough_status = false
 
 [services.dns]
 host = "1.1.1.1"
