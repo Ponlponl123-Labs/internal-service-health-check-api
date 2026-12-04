@@ -547,13 +547,40 @@ fn strip_toml_comment(line: &str) -> &str {
 }
 
 fn parse_toml_str(val: &str, line_no: usize) -> Result<String, String> {
-    let is_double = val.len() >= 2 && val.starts_with('"') && val.ends_with('"');
-    let is_single = val.len() >= 2 && val.starts_with('\'') && val.ends_with('\'');
-    if is_double || is_single {
-        Ok(val[1..val.len() - 1].to_string())
-    } else {
-        Err(format!("line {}: expected quoted string", line_no + 1))
+    if val.len() >= 2 && val.starts_with('\'') && val.ends_with('\'') {
+        return Ok(val[1..val.len() - 1].to_string());
     }
+    if !(val.len() >= 2 && val.starts_with('"') && val.ends_with('"')) {
+        return Err(format!("line {}: expected quoted string", line_no + 1));
+    }
+
+    let inner = &val[1..val.len() - 1];
+    if !inner.contains('\\') {
+        return Ok(inner.to_string());
+    }
+
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some(other) => {
+                return Err(format!("line {}: unsupported escape '\\{other}'", line_no + 1));
+            }
+            None => {
+                return Err(format!("line {}: trailing backslash in string", line_no + 1));
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn parse_toml_int(val: &str, line_no: usize) -> Result<u64, String> {
@@ -603,5 +630,19 @@ type = "TCP"
         assert_eq!(settings.rate_limit_per_min, 120);
         assert_eq!(settings.registry_config.timeout, Duration::from_millis(1500));
         assert!(services.contains_key("POSTGRES"));
+    }
+
+    #[test]
+    fn unescapes_double_quoted_toml_strings() {
+        let toml = r#"
+[server]
+api_token = "tok\"en\\1"
+host = 'C:\literal'
+"#;
+        let mut settings = ServerSettings::default();
+        let mut services = HashMap::new();
+        apply_toml(toml, &mut settings, &mut services).unwrap();
+        assert_eq!(settings.api_token.as_deref(), Some(b"tok\"en\\1".as_slice()));
+        assert_eq!(settings.host, r"C:\literal");
     }
 }

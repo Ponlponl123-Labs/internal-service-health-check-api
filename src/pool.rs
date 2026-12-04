@@ -68,11 +68,19 @@ impl ThreadPool {
     where
         F: FnOnce() + Send + 'static,
     {
+        self.try_execute_with(f, |job| job())
+    }
+
+    pub fn try_execute_with<T, F>(&self, item: T, f: F) -> Result<(), T>
+    where
+        T: Send + 'static,
+        F: FnOnce(T) + Send + 'static,
+    {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.shutdown || state.jobs.len() >= self.shared.max_queue {
-            return Err(f);
+            return Err(item);
         }
-        state.jobs.push_back(Box::new(f));
+        state.jobs.push_back(Box::new(move || f(item)));
         self.shared.pending.store(state.jobs.len(), Ordering::Relaxed);
         self.shared.cvar.notify_one();
         Ok(())

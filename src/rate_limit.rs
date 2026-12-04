@@ -12,7 +12,7 @@ const MASSIVE_CLEANUP_THRESHOLD: usize = 65_536;
 
 #[derive(Clone, Copy, Default)]
 struct Bucket {
-    ip_bits: u128,
+    ip: Option<IpAddr>,
     last_ms: u32,
     tokens_milli: u32,
 }
@@ -26,7 +26,7 @@ struct CompactBucket {
 enum Store {
     Empty,
     Fixed(Box<[Bucket]>),
-    Massive(HashMap<u128, CompactBucket>),
+    Massive(HashMap<IpAddr, CompactBucket>),
 }
 
 pub struct RateLimiter {
@@ -40,17 +40,36 @@ fn normalize_bucket_size(size: usize) -> usize {
 }
 
 #[inline]
-fn ip_to_u128(ip: IpAddr) -> u128 {
-    match ip {
-        IpAddr::V4(v4) => (u32::from(v4) as u128) | (1u128 << 127),
-        IpAddr::V6(v6) => u128::from(v6) | 1,
-    }
+fn hash_ip(ip: IpAddr, mask: usize) -> usize {
+    let v = match ip {
+        IpAddr::V4(v4) => u32::from(v4) as u128,
+        IpAddr::V6(v6) => u128::from(v6),
+    };
+    let x = (v as u64) ^ ((v >> 64) as u64);
+    (x.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as usize & mask
 }
 
 #[inline]
-fn hash_ip(v: u128, mask: usize) -> usize {
-    let x = (v as u64) ^ ((v >> 64) as u64);
-    (x.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as usize & mask
+fn refill_and_consume(
+    last_ms: &mut u32,
+    tokens_milli: &mut u32,
+    now_ms: u32,
+    per_min: u32,
+    burst_milli: u32,
+) -> bool {
+    let elapsed_ms = now_ms.wrapping_sub(*last_ms) as u64;
+    let added = elapsed_ms.saturating_mul(per_min as u64) / 60;
+    *tokens_milli = (*tokens_milli as u64)
+        .saturating_add(added)
+        .min(burst_milli as u64) as u32;
+    *last_ms = now_ms;
+
+    if *tokens_milli >= 1000 {
+        *tokens_milli -= 1000;
+        true
+    } else {
+        false
+    }
 }
 
 impl RateLimiter {
@@ -80,7 +99,6 @@ impl RateLimiter {
         }
         let burst_milli = (burst.max(1) as u64).saturating_mul(1000).min(u32::MAX as u64) as u32;
         let now_ms = self.started_at.elapsed().as_millis() as u32;
-        let key = ip_to_u128(ip);
 
         let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -96,27 +114,15 @@ impl RateLimiter {
                 }
             };
 
-            if map.len() >= MASSIVE_CLEANUP_THRESHOLD && !map.contains_key(&key) {
+            if map.len() >= MASSIVE_CLEANUP_THRESHOLD && !map.contains_key(&ip) {
                 map.retain(|_, b| now_ms.wrapping_sub(b.last_ms) <= 120_000);
             }
 
-            let entry = map.entry(key).or_insert(CompactBucket {
+            let entry = map.entry(ip).or_insert(CompactBucket {
                 last_ms: now_ms,
                 tokens_milli: burst_milli,
             });
-            let elapsed_ms = now_ms.wrapping_sub(entry.last_ms) as u64;
-            let added = elapsed_ms.saturating_mul(per_min as u64) / 60;
-            entry.tokens_milli = (entry.tokens_milli as u64)
-                .saturating_add(added)
-                .min(burst_milli as u64) as u32;
-            entry.last_ms = now_ms;
-
-            if entry.tokens_milli >= 1000 {
-                entry.tokens_milli -= 1000;
-                true
-            } else {
-                false
-            }
+            refill_and_consume(&mut entry.last_ms, &mut entry.tokens_milli, now_ms, per_min, burst_milli)
         } else {
             let target_len = normalize_bucket_size(bucket_size);
             let slots = match &mut *store {
@@ -131,37 +137,24 @@ impl RateLimiter {
             };
 
             let mask = target_len - 1;
-            let idx = hash_ip(key, mask);
+            let idx = hash_ip(ip, mask);
             let mut target = idx;
             for step in 0..4 {
                 let i = (idx + step) & mask;
                 let b = slots[i];
-                if b.ip_bits == key || b.ip_bits == 0 || now_ms.wrapping_sub(b.last_ms) > 120_000 {
+                if b.ip == Some(ip) || b.ip.is_none() || now_ms.wrapping_sub(b.last_ms) > 120_000 {
                     target = i;
                     break;
                 }
             }
 
             let entry = &mut slots[target];
-            if entry.ip_bits != key {
-                entry.ip_bits = key;
+            if entry.ip != Some(ip) {
+                entry.ip = Some(ip);
                 entry.tokens_milli = burst_milli;
                 entry.last_ms = now_ms;
-            } else {
-                let elapsed_ms = now_ms.wrapping_sub(entry.last_ms) as u64;
-                let added = elapsed_ms.saturating_mul(per_min as u64) / 60;
-                entry.tokens_milli = (entry.tokens_milli as u64)
-                    .saturating_add(added)
-                    .min(burst_milli as u64) as u32;
-                entry.last_ms = now_ms;
             }
-
-            if entry.tokens_milli >= 1000 {
-                entry.tokens_milli -= 1000;
-                true
-            } else {
-                false
-            }
+            refill_and_consume(&mut entry.last_ms, &mut entry.tokens_milli, now_ms, per_min, burst_milli)
         }
     }
 }
@@ -175,7 +168,7 @@ impl Default for RateLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]
     fn enforces_burst_in_fixed_and_massive_modes() {
@@ -191,5 +184,19 @@ mod tests {
         assert!(!rl.allow_with_mode(ip, 60, 2, true, 64));
 
         assert!(rl.allow(ip, 0, 0));
+    }
+
+    #[test]
+    fn separates_adjacent_ipv6_addresses() {
+        let rl = RateLimiter::new();
+        let ip0 = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+        let ip1 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        assert!(rl.allow_with_mode(ip0, 60, 1, false, 64));
+        assert!(!rl.allow_with_mode(ip0, 60, 1, false, 64));
+        assert!(rl.allow_with_mode(ip1, 60, 1, false, 64));
+
+        assert!(rl.allow_with_mode(ip0, 60, 1, true, 64));
+        assert!(!rl.allow_with_mode(ip0, 60, 1, true, 64));
+        assert!(rl.allow_with_mode(ip1, 60, 1, true, 64));
     }
 }

@@ -476,7 +476,20 @@ fn check_icmp_health(ip: IpAddr, timeout: Duration) -> bool {
     cmd.args(["-c", "1", "-W", &secs, &ip_str]);
 
     let _ = (&ms, &secs);
-    cmd.status().map(|s| s.success()).unwrap_or(false)
+    match cmd.status() {
+        Ok(s) => s.success(),
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| {
+                    eprintln!(
+                        "Warning: 'ping' binary not found; ICMP health checks will fail (expected in scratch containers)"
+                    );
+                });
+            }
+            false
+        }
+    }
 }
 
 #[cfg(test)]

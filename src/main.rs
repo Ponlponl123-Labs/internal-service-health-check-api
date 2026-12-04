@@ -1,7 +1,7 @@
 use internal_service_health_check_api::{
     ThreadPool,
     config::ConfigManager,
-    http::{handle_connection_keepalive, handle_connection_with_metrics},
+    http::{handle_connection_keepalive, handle_connection_with_metrics, write_busy_response},
     metrics::Metrics,
     rate_limit::RateLimiter,
 };
@@ -41,9 +41,11 @@ fn main() {
             let lim = Arc::clone(&limiter);
             let met = Arc::clone(&metrics);
             let pool_ref = Arc::clone(&pool);
-            let _ = pool.try_execute(move || {
+            if let Err(stream) = pool.try_execute_with(stream, move |stream| {
                 handle_connection_keepalive(stream, &mgr, &lim, Some(&met), || !pool_ref.has_pending());
-            });
+            }) {
+                write_busy_response(stream);
+            }
         }
     }
 }
